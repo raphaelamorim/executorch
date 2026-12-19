@@ -338,6 +338,8 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   std::optional<batching::SessionId> clone(
       batching::SessionId source,
       batching::Position upto) override;
+  std::optional<std::size_t> checkpoint_bytes(
+      batching::SessionId session) const override;
   void set_sampling(
       batching::SessionId session,
       const batching::SamplingParams& params,

@@ -25,6 +25,7 @@
 #include <executorch/backends/aoti/slim/factory/from_blob.h>
 #include <executorch/backends/aoti/utils.h>
 #include <executorch/backends/cuda/runtime/cuda_kv_pool.h>
+#include <executorch/backends/cuda/runtime/resume_observation.h>
 #include <executorch/extension/cuda/cuda_allocator.h>
 #include <executorch/extension/cuda/device_guard.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
@@ -1411,6 +1412,21 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     return Error::Ok;
   }
 
+  std::optional<std::size_t> checkpoint_bytes() const override {
+    std::lock_guard<std::mutex> guard(mutex_);
+    std::size_t bytes = 0;
+    for (std::size_t i = 0; i < layer_rows_.size(); ++i) {
+      const auto rows = static_cast<std::size_t>(layer_rows_[i]);
+      const auto slot = pool_.layer_row_bytes(i);
+      if (!slot ||
+          rows > (std::numeric_limits<std::size_t>::max() - bytes) / 2 / slot) {
+        return std::nullopt;
+      }
+      bytes += 2 * rows * slot;
+    }
+    return bytes;
+  }
+
   // logical_length is the longest sequence: every column holds that many rows.
   OffGraphKVMetrics metrics() const override {
     std::lock_guard<std::mutex> guard(mutex_);
@@ -1506,6 +1522,79 @@ class CudaBatchedSequenceCache final : public cache::Cache,
   void* face(cache::FaceId id) override {
     return cache::expose<cache::BatchControl, CudaKVCache>(this, id);
   }
+
+#ifdef ET_CUDA_RESUME_OBSERVATION
+ public:
+  std::optional<ObservedKV> observe(int32_t owner) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    const auto it = seqs_.find(owner);
+    if (it == seqs_.end() || inflight_width_ || !pending_owners_.empty()) {
+      return std::nullopt;
+    }
+    const auto& sequence = it->second;
+    ObservedKV out{};
+    out.owner = owner;
+    out.column = sequence.column;
+    out.columns = columns_;
+    out.max_owners = max_seqs_;
+    out.position = sequence.plan.length();
+    out.written = sequence.plan.observed_written_high_water();
+    out.capacity = cfg_.capacity;
+    out.max_write = max_write_;
+    out.invalid = sequence.invalid;
+    out.poisoned = poisoned_;
+    out.inflight_width = inflight_width_;
+    out.pending_owners = pending_owners_;
+    out.step_owners = step_seq_ids_;
+    for (const auto& [id, state] : seqs_) {
+      out.mappings.emplace_back(id, state.column);
+    }
+    if (!pool_.allocated()) {
+      return out;
+    }
+    const auto device = CUDAGuard::create(pool_.device());
+    if (!device.ok() || pool_.synchronize() != Error::Ok) {
+      return std::nullopt;
+    }
+    for (size_t i = 0; i < geometry_.layers.size(); ++i) {
+      const auto& geometry = geometry_.layers[i];
+      ObservedKVLayer layer{};
+      layer.window = geometry.policy.window;
+      layer.storage = static_cast<int>(cfg_.storage_for(i));
+      layer.heads = geometry.n_kv_heads;
+      layer.head_dim = geometry.head_dim;
+      layer.held_rows = std::min(layer_rows_[i], pool_.rows() / columns_);
+      layer.copied_rows = is_ring(geometry)
+          ? layer.held_rows
+          : std::min<int64_t>(out.position, layer.held_rows);
+      layer.row_bytes = pool_.layer_row_bytes(i);
+      const size_t pitch = layer.row_bytes * columns_;
+      for (const bool value : {false, true}) {
+        auto& bytes = value ? layer.value : layer.key;
+        bytes.resize(layer.copied_rows * layer.row_bytes);
+        if (bytes.empty()) {
+          continue;
+        }
+        const auto* base =
+            static_cast<const uint8_t*>(pool_.layer_data(i, value));
+        if (cudaMemcpy2DAsync(
+                bytes.data(),
+                layer.row_bytes,
+                base + layer.row_bytes * out.column,
+                pitch,
+                layer.row_bytes,
+                layer.copied_rows,
+                cudaMemcpyDeviceToHost,
+                pool_.stream()) != cudaSuccess ||
+            cudaStreamSynchronize(pool_.stream()) != cudaSuccess) {
+          return std::nullopt;
+        }
+      }
+      out.layers.push_back(std::move(layer));
+    }
+    return out;
+  }
+#endif
 
  private:
   struct Sequence {
@@ -1783,6 +1872,13 @@ class CudaBatchedSequenceCache final : public cache::Cache,
 };
 
 } // namespace
+
+#ifdef ET_CUDA_RESUME_OBSERVATION
+std::optional<ObservedKV> observe_sequence(CudaKVCache& cache, int32_t owner) {
+  auto* sequence = dynamic_cast<CudaBatchedSequenceCache*>(&cache);
+  return sequence ? sequence->observe(owner) : std::nullopt;
+}
+#endif
 
 runtime::Error check_one_sequence_columns(int max_seqs, int64_t columns) {
   ET_CHECK_OR_RETURN_ERROR(

@@ -948,3 +948,18 @@ def test_api_dialect_and_preflight_options(argv, value, expected):
 def test_invalid_preflight_option(argv, value):
     with pytest.raises(SystemExit):
         serve._parse_args(argv + ["--streaming-preflight-timeout", value])
+
+
+def test_checkpoint_byte_budget_reaches_native_worker(argv, launch):
+    serve.main(
+        argv
+        + ["--prefix-cache-entries", "1", "--prefix-cache-max-bytes", "17179869184"]
+    )
+    command = launch.stages["spawn"].call_args.args[0]
+    assert command[command.index("--prefix_cache_max_bytes") + 1] == "17179869184"
+
+
+@pytest.mark.parametrize("value", ["-1", str(1 << 63)])
+def test_checkpoint_byte_budget_rejects_invalid_sizes(argv, value):
+    with pytest.raises(SystemExit):
+        serve._parse_args(argv + ["--prefix-cache-max-bytes", value])

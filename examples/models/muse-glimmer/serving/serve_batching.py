@@ -199,6 +199,12 @@ def _parse_args(argv=None):
         "requires batching executor cache-clone support.",
     )
     parser.add_argument(
+        "--prefix-cache-max-bytes",
+        type=int,
+        default=0,
+        help="Persistent checkpoint payload byte budget; 0 uses entry count only.",
+    )
+    parser.add_argument(
         "--prefix-capture-slots",
         type=int,
         default=0,
@@ -501,6 +507,7 @@ def _worker_command(args):
         ("max_decode_sequences", args.max_decode_sequences),
         ("max_inflight_requests", args.max_inflight_requests),
         ("prefix_cache_entries", args.prefix_cache_entries),
+        ("prefix_cache_max_bytes", args.prefix_cache_max_bytes),
         (
             "prefix_capture_slots",
             args.prefix_capture_slots if args.prefix_cache_entries else None,

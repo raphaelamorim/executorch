@@ -2991,7 +2991,7 @@ TEST_F(CudaDFlashNative, CloneBudgetRewindCapacityAndFailureAreClosed) {
   Peer::check(*executor_, *full, 20);
   Peer::check(*executor_, *clipped, 7);
   EXPECT_EQ(Peer::hidden(*executor_, *clipped), hidden_rows(4, 3));
-  EXPECT_EQ(Peer::pending(*executor_, *full), prediction(19));
+  EXPECT_FALSE(Peer::pending(*executor_, *full));
   EXPECT_FALSE(Peer::pending(*executor_, *clipped));
   EXPECT_FALSE(executor_->clone(sid, 21));
   executor_->set_sampling(*full, {}, 0);
@@ -2999,9 +2999,10 @@ TEST_F(CudaDFlashNative, CloneBudgetRewindCapacityAndFailureAreClosed) {
   fixture_->rejected.fill(0);
   const auto before = executor_->stats();
   ASSERT_TRUE(executor_->execute({{input(*full, 20, {prediction(19)})}}, out));
-  EXPECT_EQ(out.outputs[0]->tokens, Tokens({prediction(20)}));
+  EXPECT_EQ(out.outputs[0]->tokens, predictions(20, 2));
   EXPECT_EQ(
-      executor_->stats().target_preamble_calls, before.target_preamble_calls);
+      executor_->stats().target_preamble_calls,
+      before.target_preamble_calls + 1);
   Peer::check(*executor_, sid, 20);
   ASSERT_TRUE(Peer::rewind(*executor_, sid, 7));
   EXPECT_FALSE(Peer::pending(*executor_, sid));

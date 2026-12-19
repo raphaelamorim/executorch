@@ -10,7 +10,7 @@ set(EXECUTORCH_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../../..)
 
 include(${EXECUTORCH_ROOT}/tools/cmake/Test.cmake)
 
-set(_test_srcs scheduler_test.cpp runner_test.cpp prefix_cache_test.cpp
+set(_test_srcs scheduler_test.cpp runner_test.cpp prefix_cache_test.cpp checkpoint_index_test.cpp
                opaque_input_test.cpp
 )
 

@@ -1134,30 +1134,29 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {
       next_session_ == std::numeric_limits<SessionId>::max()) {
     return std::nullopt;
   }
-  auto target_id =
-      admit_target([this] { return target_->cache_control().seq_new(); });
-  if (!target_id) {
-    return std::nullopt;
-  }
-  limit_draft_growth();
-  auto draft_id = draft_ctl_->seq_new();
-  if (!draft_id) {
-    if (target_->cache_control().seq_rm(*target_id)) {
-      idle_compaction_.resume_target();
-    }
-    return std::nullopt;
-  }
+  idle_compaction_.resume();
 #if ET_HAS_EXCEPTIONS
   try {
 #endif
+    auto target_id =
+        admit_target([this] { return target_->cache_control().seq_new(); });
+    if (!target_id) {
+      return std::nullopt;
+    }
+    batching::SequenceGuard target_owner(target_->cache_control(), *target_id);
+    limit_draft_growth();
+    auto draft_id = draft_ctl_->seq_new();
+    if (!draft_id) {
+      return std::nullopt;
+    }
+    batching::SequenceGuard draft_owner(*draft_ctl_, *draft_id);
     const auto session = next_session_++;
     sessions_.emplace(session, State{*target_id, *draft_id, row_bytes_});
+    target_owner.release();
+    draft_owner.release();
     return session;
 #if ET_HAS_EXCEPTIONS
   } catch (...) {
-    target_->cache_control().seq_rm(*target_id);
-    draft_ctl_->seq_rm(*draft_id);
-    idle_compaction_.resume();
     return std::nullopt;
   }
 #endif
@@ -1191,55 +1190,73 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
   const auto& state = it->second;
   const int draft_position = draft_ctl_->pos(state.draft_id);
   const int draft_upto = std::min<int>(upto, draft_position);
-  const int32_t source_target = state.target_id;
-  auto target_id = admit_target([this, upto, source_target] {
-    return upto == 0 ? target_->cache_control().seq_new()
-                     : target_->cache_control().seq_clone(source_target, upto);
-  });
-  if (!target_id) {
+  const auto kept =
+      df::kept_hidden_rows(state.hidden.rows(), draft_position, upto);
+  // Reject inconsistent frontiers/backlog before allocating either owner.
+  if (draft_position < 0 || draft_position > state.frontier || !kept ||
+      target_->cache_control().pos(state.target_id) != state.frontier) {
     return std::nullopt;
   }
-  limit_draft_growth();
-  auto draft_id = draft_upto == 0
-      ? draft_ctl_->seq_new()
-      : draft_ctl_->seq_clone(state.draft_id, draft_upto);
-  if (!draft_id) {
-    if (target_->cache_control().seq_rm(*target_id)) {
-      idle_compaction_.resume_target();
-    }
-    return std::nullopt;
-  }
+  idle_compaction_.resume();
 #if ET_HAS_EXCEPTIONS
   try {
 #endif
+    const int32_t source_target = state.target_id;
+    auto target_id = admit_target([this, upto, source_target] {
+      return upto == 0
+          ? target_->cache_control().seq_new()
+          : target_->cache_control().seq_clone(source_target, upto);
+    });
+    if (!target_id) {
+      return std::nullopt;
+    }
+    // Own target immediately: draft admission and hidden allocation may throw.
+    batching::SequenceGuard target_owner(target_->cache_control(), *target_id);
+    limit_draft_growth();
+    auto draft_id = draft_upto == 0
+        ? draft_ctl_->seq_new()
+        : draft_ctl_->seq_clone(state.draft_id, draft_upto);
+    if (!draft_id) {
+      return std::nullopt;
+    }
+    batching::SequenceGuard draft_owner(*draft_ctl_, *draft_id);
     State copy{*target_id, *draft_id, row_bytes_};
     copy.frontier = upto;
-    copy.pending = upto == state.frontier ? state.pending : std::nullopt;
-    const auto kept =
-        df::kept_hidden_rows(state.hidden.rows(), draft_position, upto);
-    if (!kept ||
-        !copy.hidden.append(
-            state.hidden.data(),
-            *kept,
-            ::executorch::extension::cuda::getCallerStream().value_or(
-                cudaStreamPerThread))) {
-      target_->cache_control().seq_rm(*target_id);
-      draft_ctl_->seq_rm(*draft_id);
-      idle_compaction_.resume();
+    // A prefix clone has no emitted feedback. Retaining a sampled pending
+    // token could incorrectly select pending_decode for a coincidentally equal
+    // new prompt suffix under a different request sampling policy.
+    copy.pending.reset();
+    if (!copy.hidden.append(state.hidden.data(), *kept, caller_stream())) {
       return std::nullopt;
     }
     count_rows(true, true, *kept);
     const auto session = next_session_++;
     sessions_.emplace(session, std::move(copy));
+    target_owner.release();
+    draft_owner.release();
     return session;
 #if ET_HAS_EXCEPTIONS
   } catch (...) {
-    target_->cache_control().seq_rm(*target_id);
-    draft_ctl_->seq_rm(*draft_id);
-    idle_compaction_.resume();
     return std::nullopt;
   }
 #endif
+}
+
+std::optional<std::size_t> MuseGlimmerCudaDFlashExecutor::checkpoint_bytes(
+    SessionId session) const {
+  const auto it = sessions_.find(session);
+  if (it == sessions_.end() || failed_ || it->second.poisoned) {
+    return std::nullopt;
+  }
+  const auto target = target_->checkpoint_bytes(it->second.target_id);
+  const auto draft = draft_kv_->checkpoint_bytes();
+  const auto hidden = it->second.hidden.capacity() * row_bytes_;
+  const auto limit = std::numeric_limits<std::size_t>::max();
+  if (!target || !draft || *target > limit - *draft ||
+      hidden > limit - *target - *draft) {
+    return std::nullopt;
+  }
+  return *target + *draft + hidden;
 }
 
 void MuseGlimmerCudaDFlashExecutor::set_sampling(

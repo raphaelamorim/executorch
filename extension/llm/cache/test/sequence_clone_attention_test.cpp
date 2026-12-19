@@ -6,6 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <executorch/extension/llm/batching/executor_utils.h>
 #include <executorch/extension/llm/cache/cell_cache.h>
 #include <executorch/extension/llm/cache/sequence_cache.h>
 
@@ -449,5 +450,42 @@ TEST(CellCloneTest, SourceIdReuseDoesNotChangeClone) {
   EXPECT_TRUE(control.seq_rm(*reused));
   EXPECT_EQ(control.free_cells(), control.capacity());
 }
+
+#if ET_HAS_EXCEPTIONS
+TEST(CellCloneTest, TargetDraftGuardsRollbackEveryAcquisitionBoundary) {
+  using executorch::extension::llm::batching::SequenceGuard;
+  for (int fail_after : {1, 2}) {
+    CellCache target(kAttentionGeometry, attention_config(1));
+    CellCache draft(kAttentionGeometry, attention_config(1));
+    const auto original_target = target.seq_new();
+    const auto original_draft = draft.seq_new();
+    ASSERT_TRUE(original_target && original_draft);
+    append_cells(target, *original_target, 4);
+    append_cells(draft, *original_draft, 3);
+    const auto target_free = target.free_cells();
+    const auto draft_free = draft.free_cells();
+    int32_t copied_target = -1, copied_draft = -1;
+    try {
+      copied_target = *target.seq_clone(*original_target, 4);
+      SequenceGuard target_owner(target, copied_target);
+      if (fail_after == 1)
+        throw std::bad_alloc();
+      copied_draft = *draft.seq_clone(*original_draft, 3);
+      SequenceGuard draft_owner(draft, copied_draft);
+      // An auxiliary-buffer or session-table allocation fails after both KV
+      // owners exist, before publication transfers either of them.
+      throw std::bad_alloc();
+    } catch (const std::bad_alloc&) {
+    }
+    EXPECT_FALSE(target.seq_rm(copied_target));
+    if (copied_draft >= 0)
+      EXPECT_FALSE(draft.seq_rm(copied_draft));
+    EXPECT_EQ(target.pos(*original_target), 4);
+    EXPECT_EQ(draft.pos(*original_draft), 3);
+    EXPECT_EQ(target.free_cells(), target_free);
+    EXPECT_EQ(draft.free_cells(), draft_free);
+  }
+}
+#endif
 
 } // namespace

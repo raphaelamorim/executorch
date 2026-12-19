@@ -65,6 +65,9 @@ using PrefixSpan ET_EXPERIMENTAL = std::variant<TokenSpan, OpaqueSpan>;
 // Keys describe content under one immutable model/configuration.
 struct ET_EXPERIMENTAL PrefixIdentity {
   std::vector<PrefixSpan> spans;
+  // Reuse domain supplied by the preparer; zero is the runtime-local domain.
+  // Different tenants/export identities must never share a domain.
+  std::uint64_t namespace_id = 0;
 
   // Zero denotes empty or invalid metadata. Validate before comparison/use.
   std::size_t size() const {
@@ -103,7 +106,7 @@ ET_EXPERIMENTAL inline PrefixIdentity token_identity(TokenInputPtr tokens) {
 ET_EXPERIMENTAL inline std::size_t common_prefix(
     const PrefixIdentity& a,
     const PrefixIdentity& b) {
-  if (!a.size() || !b.size()) {
+  if (a.namespace_id != b.namespace_id || !a.size() || !b.size()) {
     return 0;
   }
   std::size_t i = 0, j = 0, x = 0, y = 0, matched = 0;

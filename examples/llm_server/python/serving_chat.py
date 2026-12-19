@@ -933,9 +933,12 @@ class ServingChat:
         stopped: bool = False,
         worker_finish: Optional[str] = None,
     ) -> str:
-        # Precedence: tool call > stop boundary > worker reason > length heuristic.
-        # `stopped` (a server-side stop sequence / special token) wins even over
-        # the worker, since that truncation happened in the control plane.
+        # A complete tool payload does not imply natural generation completion.
+        # Preserve an explicit worker budget exhaustion unless the server already
+        # cut the output at a stop boundary. Keep tool-call precedence at that
+        # boundary, on natural completion, and for workers without a reason.
+        if worker_finish == "length" and not stopped:
+            return "length"
         if tool_calls:
             return "tool_calls"
         if stopped:

@@ -208,6 +208,10 @@ class ET_EXPERIMENTAL Session {
   // the next generation. Returns 0 for a default or moved-from Session.
   Position position() const noexcept;
 
+  // Fixed charge recorded at clone publication; only meaningful for an idle
+  // checkpoint. A subsequently generated writable branch may grow.
+  std::optional<std::size_t> checkpoint_bytes() const noexcept;
+
   // An independent, idle session holding committed [0, upto), with no pending
   // prediction, generation, or sampling policy. The source may be generating;
   // upto is checked against its accepted committed position on the engine

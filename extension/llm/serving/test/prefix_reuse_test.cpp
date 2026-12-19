@@ -219,6 +219,9 @@ class Executor : public batching::testing::FakeExecutor {
     produced_.erase(session);
     advanced_.erase(session);
   }
+  std::optional<std::size_t> checkpoint_bytes(SessionId) const override {
+    return 64; // bounded execution payload for this CPU executor
+  }
   std::optional<SessionId> clone(SessionId source, Position upto) override {
     ++clone_calls;
     {
@@ -1173,6 +1176,27 @@ INSTANTIATE_TEST_SUITE_P(
     IntervalAndCustomPolicy,
     PromptEndCombinationTest,
     ::testing::Bool());
+
+TEST_F(PrefixReuseTest, ByteBudgetBoundsPublicationAcrossIndependentRequests) {
+  config.max_sessions = 1;
+  config.prefix_cache_capacity = 2;
+  config.prefix_cache_max_bytes = 80; // 64 execution + two uint64 token IDs
+  start();
+  submit(output(), {1, 2}, std::nullopt).wait();
+  submit(output(), {3, 4}, std::nullopt).wait();
+  auto warm = output();
+  submit(warm, {3, 4, 5}, std::nullopt).wait();
+  ASSERT_TRUE(warm->terminal);
+  ASSERT_FALSE(warm->terminal->error);
+  EXPECT_EQ(warm->terminal->stats.reused_prompt_tokens, 2u);
+  // The longer incoming snapshot exceeds the budget, preserving {3,4}.
+  auto still_warm = output();
+  submit(still_warm, {3, 4, 6}, std::nullopt).wait();
+  EXPECT_EQ(still_warm->terminal->stats.reused_prompt_tokens, 2u);
+  auto evicted = output();
+  submit(evicted, {1, 2}, std::nullopt).wait();
+  EXPECT_EQ(evicted->terminal->stats.reused_prompt_tokens, 0u);
+}
 
 TEST_F(PrefixReuseTest, CancellationDuringPromptEndCloneReleasesAdmission) {
   config.prefix_checkpoint_prompt_end = PromptEndCapture::Every;

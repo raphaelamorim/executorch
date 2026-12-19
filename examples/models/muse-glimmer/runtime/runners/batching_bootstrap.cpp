@@ -131,6 +131,10 @@ DEFINE_int32(
     prefix_cache_entries,
     0,
     "Text/image prefix snapshots; zero disables");
+DEFINE_uint64(
+    prefix_cache_max_bytes,
+    0,
+    "Persistent checkpoint payload byte budget; 0 retains count-only admission");
 DEFINE_int32(
     prefix_checkpoint_interval,
     0,
@@ -277,6 +281,7 @@ create_muse_glimmer_batching_runtime(
   serving.reject_truncated_completion = reject_truncated_completion;
   serving.max_pending_operations = FLAGS_max_inflight_requests;
   serving.prefix_cache_capacity = FLAGS_prefix_cache_entries;
+  serving.prefix_cache_max_bytes = FLAGS_prefix_cache_max_bytes;
   serving.max_prefix_captures = FLAGS_prefix_capture_slots;
   serving.prefix_checkpoint_interval = FLAGS_prefix_checkpoint_interval;
   serving.prefix_checkpoint_prompt_end = every_prompt_end

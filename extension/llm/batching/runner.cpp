@@ -73,6 +73,7 @@ struct GenerationHandleState {
 };
 
 struct SessionStatus {
+  std::optional<std::size_t> checkpoint_bytes;
   std::atomic<bool> open{true};
   // The session's executor-committed position. It lives here rather than on
   // the engine thread's SessionRecord so that Session::position() can read it
@@ -618,6 +619,10 @@ Position Session::position() const noexcept {
   return state_->status->position.load(std::memory_order_acquire);
 }
 
+std::optional<std::size_t> Session::checkpoint_bytes() const noexcept {
+  return state_ ? state_->status->checkpoint_bytes : std::nullopt;
+}
+
 std::future<std::optional<Session>> Session::clone_async(Position upto) const {
   if (!valid()) {
     std::promise<std::optional<Session>> ack;
@@ -1000,6 +1005,7 @@ bool RunnerImpl::process_command_(CloneCommand command) {
         if (lifecycle_.load(std::memory_order_relaxed) == Lifecycle::Running) {
           auto status = std::make_shared<SessionStatus>();
           status->position.store(command.upto, std::memory_order_relaxed);
+          status->checkpoint_bytes = executor_.checkpoint_bytes(*sid);
           SessionRecord record;
           record.status = status;
           sessions_.emplace(*sid, std::move(record));

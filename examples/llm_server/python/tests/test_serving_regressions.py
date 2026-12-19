@@ -60,6 +60,7 @@ def test_text_to_a_worker_without_images_is_served(make_client):
 def test_unknown_context_is_omitted_from_model_metadata(make_client):
     client, _ = make_client()
     assert "context_length" not in client.get("/v1/models").json()["data"][0]
+    assert "max_model_len" not in client.get("/v1/models").json()["data"][0]
 
 
 @pytest.mark.parametrize("failed", [False, True])
@@ -138,6 +139,7 @@ def test_model_metadata_reports_context_limit(make_client):
     client, _ = make_client(max_context=65536)
     model = client.get("/v1/models").json()["data"][0]
     assert model["context_length"] == 65536
+    assert model["max_model_len"] == 65536
 
 
 def test_heartbeat_does_not_cancel_or_duplicate_pending_token():

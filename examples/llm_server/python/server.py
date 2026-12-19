@@ -366,6 +366,7 @@ def build_app(
                 ModelCard(
                     id=model_id,
                     context_length=_current_serving(app).max_context,
+                    max_model_len=_current_serving(app).max_context,
                 )
             ]
         )

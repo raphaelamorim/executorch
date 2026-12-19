@@ -241,6 +241,8 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   std::optional<llm_batching::SessionId> clone(
       llm_batching::SessionId source,
       llm_batching::Position upto) override;
+  std::optional<std::size_t> checkpoint_bytes(
+      llm_batching::SessionId session) const override;
   void set_sampling(
       llm_batching::SessionId session,
       const llm_batching::SamplingParams& params,

@@ -106,6 +106,11 @@ class CudaKVCache {
 
   virtual OffGraphKVMetrics metrics() const = 0;
 
+  // Full-capacity private sequence bytes, stable across pool growth/compaction.
+  virtual std::optional<std::size_t> checkpoint_bytes() const {
+    return std::nullopt;
+  }
+
   // Sequence-layout captures/launches and failed captures for a named method.
   // Other layouts do not expose these counters.
   // Read between executes under the executor's engine-thread contract.

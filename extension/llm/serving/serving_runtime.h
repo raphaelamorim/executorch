@@ -63,6 +63,9 @@ struct ET_EXPERIMENTAL ServingRuntimeConfig {
   // provision max_sessions + prefix_cache_capacity + resolved_prefix_captures()
   // rows.
   std::size_t prefix_cache_capacity = 0;
+  // Persistent checkpoint payload budget. Zero keeps legacy count-only
+  // admission. CUDA sequence checkpoints report full-capacity KV charges.
+  std::size_t prefix_cache_max_bytes = 0;
   // Capture at absolute interval multiples and the initial prompt end.
   // Requires cache capacity; zero disables periodic capture.
   std::size_t prefix_checkpoint_interval = 0;

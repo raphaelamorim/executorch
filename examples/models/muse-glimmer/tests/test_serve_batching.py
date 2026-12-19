@@ -301,6 +301,33 @@ def test_prefix_capture_override_reaches_worker(arguments, captures):
     assert f"--prefix_capture_slots={captures}" in serve_batching._worker_command(args)
 
 
+@pytest.mark.parametrize("budget", [None, 0, 1, 16 << 30, (1 << 63) - 1])
+def test_prefix_byte_budget_reaches_worker(arguments, budget):
+    options = ["--prefix-cache-entries", "1"]
+    if budget is not None:
+        options += ["--prefix-cache-max-bytes", str(budget)]
+    args = serve_batching._parse_args(arguments + options)
+    expected = 0 if budget is None else budget
+    assert args.prefix_cache_max_bytes == expected
+    command = serve_batching._worker_command(args)
+    assert command.count(f"--prefix_cache_max_bytes={expected}") == 1
+
+
+@pytest.mark.parametrize("budget", ["-1", str(1 << 63), str(1 << 64)])
+def test_prefix_byte_budget_rejects_out_of_range(arguments, capsys, budget):
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(arguments + ["--prefix-cache-max-bytes", budget])
+    assert error.value.code == 2
+    assert "must fit a nonnegative signed 64-bit integer" in capsys.readouterr().err
+
+
+def test_prefix_byte_budget_rejects_noninteger(arguments, capsys):
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(arguments + ["--prefix-cache-max-bytes", "1.5"])
+    assert error.value.code == 2
+    assert "invalid int value" in capsys.readouterr().err
+
+
 def test_prompt_end_capture_is_opt_in_and_reaches_worker(arguments, capsys):
     default = serve_batching._parse_args(arguments + ["--prefix-cache-entries", "4"])
     assert default.prefix_checkpoint_prompt_end == "initial"

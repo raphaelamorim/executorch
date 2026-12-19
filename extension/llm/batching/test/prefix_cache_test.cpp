@@ -89,6 +89,13 @@ class HistoryExecutor final : public Executor {
     return id;
   }
 
+  std::optional<std::size_t> checkpoint_bytes(SessionId) const override {
+    const auto charge = charged_bytes.load();
+    return charge == std::numeric_limits<std::size_t>::max()
+        ? std::nullopt
+        : std::optional<std::size_t>(charge);
+  }
+
   void set_sampling(
       SessionId id,
       const SamplingParams&,
@@ -151,6 +158,7 @@ class HistoryExecutor final : public Executor {
   }
 
   std::atomic<std::size_t> max_sessions{64};
+  std::atomic<std::size_t> charged_bytes{64};
   std::atomic<Position> retained_tail{std::numeric_limits<Position>::max()};
   std::atomic<bool> reject_clones{false};
   std::atomic<bool> throw_next_clone{false};
@@ -698,7 +706,7 @@ TEST_F(PrefixCacheTest, CustomMetadataPolicyCanProtectAnAnchor) {
   expect_cold_match(*match, {1, 2, 9});
 }
 
-TEST_F(PrefixCacheTest, DuplicateRefreshesMetadataAndReleasesPreviousHints) {
+TEST_F(PrefixCacheTest, DuplicateKeepsPayloadAndProvenanceTogether) {
   auto original = std::make_shared<const int>(1);
   auto refreshed = std::make_shared<const int>(2);
   std::weak_ptr<const int> old = original;
@@ -707,14 +715,14 @@ TEST_F(PrefixCacheTest, DuplicateRefreshesMetadataAndReleasesPreviousHints) {
   PrefixCache cache(1, [&](const auto& incoming, const auto& entries) {
     ++calls;
     EXPECT_FALSE(incoming.metadata);
-    EXPECT_EQ(entries.front().metadata, current.lock());
+    EXPECT_EQ(entries.front().metadata, old.lock());
     return 0;
   });
   ASSERT_TRUE(cache.insert({1, 2}, snapshot({1, 2}), std::move(original)));
   ASSERT_TRUE(cache.insert({1, 2}, snapshot({1, 2}), std::move(refreshed)));
   EXPECT_EQ(calls, 0u);
-  EXPECT_TRUE(old.expired());
-  EXPECT_FALSE(current.expired());
+  EXPECT_FALSE(old.expired());
+  EXPECT_TRUE(current.expired());
   ASSERT_TRUE(cache.lookup({1, 2, 9}));
   ASSERT_TRUE(cache.insert({3, 4}, snapshot({3, 4})));
   EXPECT_EQ(calls, 1u);
@@ -863,6 +871,8 @@ TEST_F(PrefixCacheTest, BranchesSurviveSourceClosureAndSnapshotEviction) {
   auto left = cache.lookup({1, 2, 3, 8});
   auto right = cache.lookup({1, 2, 3, 9});
   ASSERT_TRUE(left && right);
+  left->lease.reset(); // branch adoption releases the source pin
+  right->lease.reset();
   ASSERT_TRUE(cache.insert({20, 21}, snapshot({20, 21})));
   cache.clear();
   ASSERT_TRUE(executor.wait_for_live(2));
@@ -924,6 +934,8 @@ TEST_F(PrefixCacheTest, FindRefreshesLruOnlyAfterTouch) {
     if (adopt) {
       cache.touch(*match);
     }
+    match->lease
+        .reset(); // adoption complete; independent branch remains usable
     ASSERT_TRUE(cache.insert({5, 6}, snapshot({5, 6})));
     EXPECT_EQ(cache.lookup({1, 2, 9}).has_value(), adopt);
     EXPECT_EQ(cache.lookup({3, 4, 9}).has_value(), !adopt);
@@ -1635,3 +1647,94 @@ TEST_F(
 }
 
 } // namespace
+
+TEST_F(PrefixCacheTest, ByteBudgetAndActiveLeaseAreTransactional) {
+  // Each checkpoint charges 64 bytes of execution state plus 16 token bytes.
+  PrefixCache cache(8, {}, 160);
+  ASSERT_TRUE(cache.insert({1, 2}, snapshot({1, 2})));
+  ASSERT_TRUE(cache.insert({3, 4}, snapshot({3, 4})));
+  EXPECT_EQ(cache.bytes(), 160u);
+  auto first = cache.lookup({1, 2, 9});
+  auto second = cache.lookup({3, 4, 9});
+  ASSERT_TRUE(first && second);
+  EXPECT_FALSE(cache.insert({5, 6}, snapshot({5, 6})));
+  EXPECT_EQ(cache.size(), 2u);
+  EXPECT_EQ(cache.bytes(), 160u);
+  first->lease.reset();
+  ASSERT_TRUE(cache.insert({5, 6}, snapshot({5, 6})));
+  EXPECT_FALSE(cache.lookup({1, 2, 9}));
+  expect_cold_match(*first, {1, 2, 9});
+  expect_cold_match(*second, {3, 4, 9});
+  cache.clear();
+  EXPECT_EQ(cache.bytes(), 0u);
+}
+
+TEST_F(PrefixCacheTest, UnknownAndOversizedChargesNeverEvictValidState) {
+  PrefixCache cache(2, {}, 80);
+  ASSERT_TRUE(cache.insert({1, 2}, snapshot({1, 2})));
+  executor.charged_bytes = std::numeric_limits<std::size_t>::max();
+  EXPECT_FALSE(cache.insert({3, 4}, snapshot({3, 4})));
+  executor.charged_bytes = 81;
+  EXPECT_FALSE(cache.insert({3, 4}, snapshot({3, 4})));
+  ASSERT_TRUE(cache.lookup({1, 2, 9}));
+  EXPECT_EQ(cache.bytes(), 80u);
+}
+
+TEST_F(PrefixCacheTest, LateCancelledAndStaleEpochCapturesAreDiscarded) {
+  for (bool cancelled : {false, true}) {
+    PrefixCache cache(2);
+    auto source = open();
+    generate(source, {1, 2, 3}, 1);
+    auto capture = cache.capture_prompt(source, {1, 2, 3});
+    ASSERT_TRUE(capture.capture_at(3));
+    if (!cancelled)
+      cache.clear();
+    EXPECT_FALSE(capture.collect([&] { return !cancelled; }));
+    EXPECT_EQ(cache.size(), 0u);
+    // The next generation/epoch remains usable.
+    auto next = cache.capture_prompt(source, {1, 2, 3});
+    ASSERT_TRUE(next.capture_at(3));
+    EXPECT_TRUE(next.collect());
+  }
+}
+
+TEST_F(PrefixCacheTest, CaptureAndLookupPreserveNamespace) {
+  PrefixCache cache(2);
+  auto source = open();
+  generate(source, {1, 2, 3}, 1);
+  auto identity =
+      token_identity(std::make_shared<const Tokens>(Tokens{1, 2, 3}));
+  identity.namespace_id = 7;
+  auto capture = cache.capture_identity(source, identity);
+  ASSERT_TRUE(capture.capture_at(3));
+  ASSERT_TRUE(capture.collect());
+  EXPECT_FALSE(cache.lookup({1, 2, 3, 4}));
+  auto query =
+      token_identity(std::make_shared<const Tokens>(Tokens{1, 2, 3, 4}));
+  query.namespace_id = 7;
+  auto match = cache.lookup_identity(query);
+  ASSERT_TRUE(match);
+  EXPECT_EQ(match->matched_tokens, 3u);
+}
+
+TEST_F(PrefixCacheTest, CancelledCaptureAdmissionStillDeliversGeneration) {
+  PrefixCache cache(1);
+  auto source = open();
+  auto capture = cache.capture_prompt(source, {1, 2, 3});
+  std::size_t delivered = 0;
+  int notified = 0;
+  GenConfig config;
+  config.max_new_tokens = 1;
+  auto handle = source.generate_async(
+      Tokens{1, 2, 3},
+      config,
+      capture.wrap(
+          [&](const auto& update) { delivered += update.tokens.size(); },
+          [&] { ++notified; },
+          [] { return false; }));
+  handle.wait();
+  EXPECT_EQ(delivered, 1u);
+  EXPECT_EQ(notified, 1);
+  EXPECT_TRUE(executor.clones().empty());
+  EXPECT_FALSE(capture.collect());
+}

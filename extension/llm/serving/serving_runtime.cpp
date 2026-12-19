@@ -288,7 +288,8 @@ struct ServingRuntime::Impl {
         model_preparer_(std::move(model_preparer)),
         prefix_cache_(
             config.prefix_cache_capacity,
-            config.prefix_cache_retention) {
+            config.prefix_cache_retention,
+            config.prefix_cache_max_bytes) {
     if (valid_config_) {
       runner_ =
           std::make_unique<batching::Runner>(executor, std::move(scheduler));
@@ -1233,6 +1234,8 @@ struct ServingRuntime::Impl {
     try {
 #endif
       if (request->text->prefix_capture) {
+        // An already admitted, independently owned prompt survives producer
+        // cancellation. New captures check cancellation before queuing.
         request->text->prefix_capture->collect();
       }
 #if ET_HAS_EXCEPTIONS
@@ -1477,7 +1480,9 @@ struct ServingRuntime::Impl {
           request->text->prefix_capture =
               prefix_cache_.capture_identity(session, *request->text->prompt);
           callback = request->text->prefix_capture->wrap(
-              callback, [this, request] { enqueue_capture(request); });
+              callback,
+              [this, request] { enqueue_capture(request); },
+              [request] { return !request->cancelled.load(); });
 #if ET_HAS_EXCEPTIONS
         } catch (...) {
           // Keep the original callback when optional capture setup fails.

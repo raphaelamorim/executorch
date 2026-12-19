@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include <executorch/extension/llm/batching/checkpoint_index.h>
 #include <executorch/extension/llm/batching/prefix_cache_retention.h>
 #include <executorch/extension/llm/batching/runner.h>
 
@@ -35,6 +36,9 @@ struct ET_EXPERIMENTAL PrefixMatch {
   Session session;
   std::size_t matched_tokens;
   std::uint64_t cache_entry_id = 0;
+  // Protect the source until adoption finishes. The returned Session itself
+  // is independent and remains valid after this lease or the cache is gone.
+  std::shared_ptr<const int> lease;
 };
 
 struct ET_EXPERIMENTAL PrefixCheckpoint {
@@ -95,20 +99,25 @@ class ET_EXPERIMENTAL PrefixCache {
     // capture returns on_update unchanged.
     GenerationCallback wrap(
         GenerationCallback on_update = {},
-        std::function<void()> on_ready = {}) {
+        std::function<void()> on_ready = {},
+        std::function<bool()> may_capture = {}) {
       if (!state_) {
         return on_update;
       }
       return [state = state_,
               on_update = std::move(on_update),
-              on_ready = std::move(on_ready)](const GenerationUpdate& update) {
+              on_ready = std::move(on_ready),
+              may_capture =
+                  std::move(may_capture)](const GenerationUpdate& update) {
         if (!state->attempted && !update.tokens.empty()) {
           state->attempted = true;
 #if ET_HAS_EXCEPTIONS
           try {
 #endif
-            state->snapshot = state->request_clone(
-                static_cast<Position>(state->tokens.size()));
+            if (!may_capture || may_capture()) {
+              state->snapshot = state->request_clone(
+                  static_cast<Position>(state->tokens.size()));
+            }
 #if ET_HAS_EXCEPTIONS
           } catch (...) {
             // Optional capture failure leaves generation usable.
@@ -181,7 +190,7 @@ class ET_EXPERIMENTAL PrefixCache {
     // May block; serialize with capture_at. With wrap, collect on another
     // thread after on_ready, or wait for generation to finish.
     // The PrefixCache must outlive collection.
-    bool collect() {
+    bool collect(const std::function<bool()>& may_publish = {}) {
       auto state = state_;
       if (!state || !state->snapshot.valid()) {
         return false;
@@ -191,10 +200,12 @@ class ET_EXPERIMENTAL PrefixCache {
 #endif
         auto metadata = std::move(state->metadata);
         auto snapshot = state->snapshot.get();
-        if (!snapshot) {
+        if (!snapshot || (may_publish && !may_publish()) ||
+            state->generation != cache_->generation_) {
           return false;
         }
         PrefixIdentity prefix;
+        prefix.namespace_id = state->tokens.namespace_id;
         auto remaining = state->captured_tokens;
         for (auto span : state->tokens.spans) {
           if (!remaining) {
@@ -228,6 +239,7 @@ class ET_EXPERIMENTAL PrefixCache {
       bool attempted = false;
       CheckpointMetadata metadata;
       bool notified = false;
+      std::uint64_t generation = 0;
     };
 
     static bool queue_capture(
@@ -250,8 +262,10 @@ class ET_EXPERIMENTAL PrefixCache {
 
   explicit PrefixCache(
       std::size_t max_entries,
-      RetentionPolicy retention_policy = {})
+      RetentionPolicy retention_policy = {},
+      std::size_t max_bytes = 0)
       : max_entries_(max_entries),
+        max_bytes_(max_bytes),
         retention_policy_(
             retention_policy ? std::move(retention_policy)
                              : RetentionPolicy{lru_prefix_cache_retention}) {}
@@ -291,6 +305,7 @@ class ET_EXPERIMENTAL PrefixCache {
               tokens.size(),
               false,
               std::move(metadata)});
+      capture.state_->generation = generation_;
       capture.cache_ = this;
 #if ET_HAS_EXCEPTIONS
     } catch (const std::bad_alloc&) {
@@ -300,7 +315,7 @@ class ET_EXPERIMENTAL PrefixCache {
   }
 
   // Takes an idle clone at exactly tokens.size(); refusal releases it.
-  // Duplicate keys refresh recency and metadata, keeping the existing snapshot.
+  // Duplicate keys refresh recency, keeping the existing payload and metadata.
   bool insert(
       const std::vector<Token>& tokens,
       Session snapshot,
@@ -319,43 +334,85 @@ class ET_EXPERIMENTAL PrefixCache {
         snapshot.position() != static_cast<Position>(tokens.size())) {
       return false;
     }
-    if (touch_identity(tokens)) {
-      entries_.front().metadata = std::move(metadata);
-      return true;
-    }
 #if ET_HAS_EXCEPTIONS
     try {
 #endif
-      auto victim = entries_.end();
-      if (entries_.size() == max_entries_) {
-        Entries entries;
-        entries.reserve(entries_.size());
-        for (const auto& entry : entries_) {
-          entries.push_back(EntryView{entry.tokens, entry.metadata});
+      // Charge full-capacity private KV, hidden buffers and retained token
+      // backing. Unknown backend charges cannot enter a finite byte budget.
+      const auto device = snapshot.checkpoint_bytes();
+      if (max_bytes_ && !device) {
+        return false;
+      }
+      std::size_t bytes = device.value_or(0);
+      for (const auto& span : tokens.spans) {
+        if (const auto* text = std::get_if<TokenSpan>(&span)) {
+          const auto n = text->tokens->capacity();
+          if (n > (std::numeric_limits<std::size_t>::max() - bytes) /
+                  sizeof(Token)) {
+            return false;
+          }
+          bytes += n * sizeof(Token);
         }
-        std::optional<std::size_t> index;
-#if ET_HAS_EXCEPTIONS
-        try {
-#endif
-          index = retention_policy_(EntryView{tokens, metadata}, entries);
-#if ET_HAS_EXCEPTIONS
-        } catch (...) {
+      }
+      if ((max_bytes_ && bytes > max_bytes_) ||
+          next_entry_id_ == std::numeric_limits<std::uint64_t>::max()) {
+        return false;
+      }
+      // Keep a duplicate payload and its provenance together. Never attach
+      // new metadata to another producer's numerical checkpoint.
+      if (touch_identity(tokens)) {
+        return true;
+      }
+      std::vector<std::list<Entry>::iterator> victims;
+      auto remaining = bytes_;
+      while (entries_.size() - victims.size() >= max_entries_ ||
+             (max_bytes_ && remaining > max_bytes_ - bytes)) {
+        Entries eligible;
+        std::vector<std::list<Entry>::iterator> positions;
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+          if (it->lease.use_count() == 1 &&
+              std::find(victims.begin(), victims.end(), it) == victims.end()) {
+            eligible.push_back(EntryView{it->tokens, it->metadata});
+            positions.push_back(it);
+          }
+        }
+        const auto index =
+            retention_policy_(EntryView{tokens, metadata}, eligible);
+        if (!index || *index >= positions.size()) {
           return false;
         }
-#endif
-        if (!index || *index >= entries_.size()) {
-          return false;
+        victims.push_back(positions[*index]);
+        remaining -= positions[*index]->bytes;
+      }
+      if (bytes > std::numeric_limits<std::size_t>::max() - remaining) {
+        return false;
+      }
+      // Rebuild the small owner index before publishing or evicting anything.
+      // No live ownership or index state changes on allocation failure.
+      CheckpointIndex index;
+      index.insert(tokens, next_entry_id_);
+      for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (std::find(victims.begin(), victims.end(), it) == victims.end()) {
+          index.insert(it->tokens, it->id);
         }
-        victim = std::prev(entries_.end(), entries_.size() - *index);
       }
       entries_.push_front(Entry{
-          tokens, std::move(snapshot), std::move(metadata), next_entry_id_++});
-      if (victim != entries_.end()) {
+          tokens,
+          std::move(snapshot),
+          std::move(metadata),
+          next_entry_id_,
+          bytes,
+          std::make_shared<const int>(0)});
+      index_ = std::move(index);
+      bytes_ = remaining + bytes;
+      ++next_entry_id_;
+      for (auto victim : victims) {
         entries_.erase(victim);
       }
       return true;
 #if ET_HAS_EXCEPTIONS
-    } catch (const std::bad_alloc&) {
+    } catch (...) {
+      // Optional cache publication, including policy/allocation failure.
       return false;
     }
 #endif
@@ -415,10 +472,17 @@ class ET_EXPERIMENTAL PrefixCache {
       };
       std::vector<Candidate> candidates;
       candidates.reserve(entries_.size());
+      const auto matches = index_.find(request);
       std::size_t rank = 0;
       for (auto it = entries_.begin(); it != entries_.end(); ++it, ++rank) {
-        const auto matched =
-            std::min(common_prefix(it->tokens, request), request.size() - 1);
+        const auto indexed = std::find_if(
+            matches.begin(), matches.end(), [&](const auto& match) {
+              return match.id == it->id;
+            });
+        if (indexed == matches.end()) {
+          continue;
+        }
+        const auto matched = std::min(indexed->tokens, request.size() - 1);
         if (matched > longer_than && matched <= at_most) {
           candidates.push_back(Candidate{it, matched, rank});
         }
@@ -448,7 +512,10 @@ class ET_EXPERIMENTAL PrefixCache {
           continue;
         }
         return {PrefixMatch{
-            std::move(*session), candidate.matched, candidate.entry->id}};
+            std::move(*session),
+            candidate.matched,
+            candidate.entry->id,
+            candidate.entry->lease}};
       }
 #if ET_HAS_EXCEPTIONS
     } catch (const std::bad_alloc&) {
@@ -471,7 +538,14 @@ class ET_EXPERIMENTAL PrefixCache {
   // Session destruction queues closes. Runner::shutdown() is the completion
   // boundary; a subsequent open/clone is ordered after these closes.
   void clear() {
+    ++generation_; // reject late captures from the prior cache epoch
+    index_ = CheckpointIndex{};
     entries_.clear();
+    bytes_ = 0;
+  }
+
+  std::size_t bytes() const {
+    return bytes_;
   }
 
   std::size_t size() const {
@@ -499,9 +573,15 @@ class ET_EXPERIMENTAL PrefixCache {
     Session snapshot;
     CheckpointMetadata metadata;
     std::uint64_t id;
+    std::size_t bytes;
+    std::shared_ptr<const int> lease;
   };
 
   const std::size_t max_entries_;
+  const std::size_t max_bytes_;
+  std::size_t bytes_ = 0;
+  std::uint64_t generation_ = 1;
+  CheckpointIndex index_;
   RetentionPolicy retention_policy_;
   std::list<Entry> entries_; // most recently used first
   std::uint64_t next_entry_id_ = 1;

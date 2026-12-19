@@ -194,6 +194,11 @@ class ET_EXPERIMENTAL SequenceCache : public Cache,
   int length() const {
     return length_;
   }
+#ifdef ET_CUDA_RESUME_OBSERVATION
+  int observed_written_high_water() const {
+    return written_;
+  }
+#endif
   // Whether rewind(position) would be accepted, without moving the length.
   bool can_rewind(int position) const {
     if (position > length_) {

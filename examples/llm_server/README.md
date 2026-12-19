@@ -144,3 +144,10 @@ request stop strings remain active. Rebuild the multiplexed worker to include th
 support; no chat-template changes are needed. Generation continues after EOS, but
 the HTTP response only parses and displays the first assistant turn. Usage counts
 include all generated tokens.
+
+When the worker explicitly reports budget exhaustion, the response finishes with
+`length`, even if the visible turn contains valid `tool_calls`; those validated
+payloads are still returned. Natural tool completion remains `tool_calls`, including
+when usage equals the request cap. Server-detected stop boundaries retain their
+existing precedence, and workers without a termination reason retain the legacy
+tool-call precedence and token-count fallback.

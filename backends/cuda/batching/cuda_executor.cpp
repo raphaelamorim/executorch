@@ -7,6 +7,7 @@
  */
 
 #include <executorch/backends/cuda/batching/cuda_executor.h>
+#include <executorch/backends/cuda/runtime/resume_observation.h>
 
 #include <cuda_runtime.h>
 
@@ -828,6 +829,10 @@ std::optional<SessionId> CudaExecutor::clone(SessionId source, Position upto) {
   return sessions_.clone(source, upto);
 }
 
+std::optional<std::size_t> CudaExecutor::checkpoint_bytes(SessionId) const {
+  return kv_->checkpoint_bytes();
+}
+
 void CudaExecutor::set_sampling(
     SessionId session,
     const SamplingParams& params,
@@ -853,6 +858,10 @@ Error CudaExecutor::set_input_embedder(InputEmbedder embedder) {
   embedder_ = std::move(embedder);
   return Error::Ok;
 }
+
+#ifdef ET_CUDA_RESUME_OBSERVATION
+thread_local TargetObserver resume_target_observer = nullptr;
+#endif
 
 bool CudaExecutor::execute_raw(
     const RawTargetStep& step,
@@ -970,6 +979,15 @@ bool CudaExecutor::execute_raw(
         return false;
       }
     }
+#ifdef ET_CUDA_RESUME_OBSERVATION
+    if (resume_target_observer) {
+      resume_target_observer(
+          step,
+          {off, n, logits, taps ? &*taps : nullptr, indices},
+          method.name.c_str(),
+          slice.width);
+    }
+#endif
     if (!consume({off, n, logits, taps ? &*taps : nullptr, indices})) {
       return false;
     }
@@ -1423,6 +1441,15 @@ bool CudaExecutor::execute_embeddings(
         return false;
       }
     }
+#ifdef ET_CUDA_RESUME_OBSERVATION
+    if (resume_target_observer) {
+      resume_target_observer(
+          step,
+          {off, n, logits, taps ? &*taps : nullptr, indices},
+          kEmbeddingsMethod,
+          width);
+    }
+#endif
     if (!consume({off, n, logits, taps ? &*taps : nullptr, indices})) {
       return false;
     }

@@ -129,6 +129,14 @@ class ET_EXPERIMENTAL Executor {
     return std::nullopt;
   }
 
+  // Conservative immutable checkpoint payload charge after clone, including
+  // all target/draft KV capacity and owned auxiliary buffers. nullopt means
+  // unknown: a byte-bounded cache must refuse it. Called on the engine thread.
+  // Shared scratch/allocator retention is separately bounded by the backend.
+  virtual std::optional<std::size_t> checkpoint_bytes(SessionId) const {
+    return std::nullopt;
+  }
+
   // Installs the session's sampling policy, immediately before the generation's
   // tasks are submitted, and holds until the next generation replaces it, so it
   // does not ride on each input.

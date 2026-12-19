@@ -58,6 +58,10 @@ def _validate_limits(
     ):
         if not minimum <= value <= _MAX_INT32:
             parser.error(f"{flag} must be between {minimum} and {_MAX_INT32}")
+    if not 0 <= getattr(args, "prefix_cache_max_bytes", 0) <= (1 << 63) - 1:
+        parser.error(
+            "--prefix-cache-max-bytes must fit a nonnegative signed 64-bit integer"
+        )
     every_prompt_end = prefix_checkpoint_prompt_end == "every"
     if every_prompt_end and args.prefix_checkpoint_interval:
         parser.error(
@@ -123,6 +127,7 @@ def _parse_args(argv=None):
     parser.add_argument("--max-decode-sequences", type=int, default=8)
     parser.add_argument("--max-inflight-requests", type=int, default=64)
     parser.add_argument("--prefix-cache-entries", type=int, default=0)
+    parser.add_argument("--prefix-cache-max-bytes", type=int, default=0)
     parser.add_argument(
         "--prefix-checkpoint-prompt-end",
         choices=("initial", "every"),
@@ -223,6 +228,11 @@ def main(argv=None) -> None:
                     "--prefix_cache_entries",
                     str(args.prefix_cache_entries),
                 ]
+                + (
+                    ["--prefix_cache_max_bytes", str(args.prefix_cache_max_bytes)]
+                    if args.prefix_cache_max_bytes
+                    else []
+                )
                 + (
                     ["--prefix_capture_slots", str(args.prefix_capture_slots)]
                     if args.prefix_cache_entries
